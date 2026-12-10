@@ -6,16 +6,18 @@ import hashlib
 import re
 import secrets
 
-_NONCE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_PREFIX = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 
 
-def resolve_nonce(value: str | None) -> str:
-    """LITE_NONCE when set (validated), otherwise a fresh random nonce."""
-    if not value:
-        return secrets.token_hex(8)
-    if not _NONCE.match(value):
-        raise ValueError('LITE_NONCE may only contain letters, digits, "_" and "-"')
-    return value
+def resolve_prefix(value: str | None) -> str:
+    """Return a validated relative B2 prefix with exactly one trailing slash."""
+    if value is None:
+        return f"b2-far-region-bulk-ingest/{secrets.token_hex(8)}/"
+    prefix = value.rstrip("/")
+    if not _PREFIX.fullmatch(prefix) or ".." in prefix or "." in prefix.split("/"):
+        raise ValueError("--prefix / PREFIX must be a nonempty relative path with ASCII letters, digits, "
+                         "underscores, hyphens or periods in each segment, with no '.' segment or '..'")
+    return prefix + "/"
 
 
 def sha256_hex(data: bytes) -> str:

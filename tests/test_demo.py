@@ -24,19 +24,48 @@ def test_main_configures_stdout_before_running(monkeypatch, has_reconfigure):
     monkeypatch.setattr(demo.sys, "stdout", stdout)
     scale = object()
     monkeypatch.setattr(demo, "resolve_scale", lambda value: scale)
+    monkeypatch.delenv("PREFIX", raising=False)
     monkeypatch.setattr(demo.sys, "argv", ["demo"])
     events.run.return_value = 0
     monkeypatch.setattr(demo, "run", events.run)
 
     assert demo.main() == 0
     expected = [call.reconfigure(line_buffering=True)] if has_reconfigure else []
-    assert events.mock_calls == expected + [call.run(keep=False, scale=scale)]
+    assert events.mock_calls == expected + [call.run(keep=False, scale=scale, prefix=None)]
+
+
+@pytest.mark.parametrize("args,expected", [
+    ([], "env/runs"),
+    (["--prefix", "flag/runs"], "flag/runs"),
+    (["--prefix="], ""),
+])
+def test_main_selects_prefix(monkeypatch, args, expected):
+    monkeypatch.setenv("SCALE", "default")
+    monkeypatch.setenv("PREFIX", "env/runs")
+    monkeypatch.setattr(demo.sys, "argv", ["demo", "--keep", *args])
+    run = Mock(return_value=0)
+    monkeypatch.setattr(demo, "run", run)
+    assert demo.main() == 0
+    assert run.call_args.kwargs["keep"] is True
+    assert run.call_args.kwargs["prefix"] == expected
+
+
+def test_invalid_prefix_precedes_credentials_and_storage(monkeypatch, capsys):
+    monkeypatch.setenv("SCALE", "default")
+    monkeypatch.setattr(demo.sys, "argv", ["demo", "--prefix", "../runs"])
+    access = Mock(side_effect=AssertionError("B2 access attempted"))
+    monkeypatch.setattr(demo.Settings, "from_env", access)
+    monkeypatch.setattr(demo, "make_client", access)
+
+    assert demo.main() == 1
+    assert "--prefix" in capsys.readouterr().err
+    access.assert_not_called()
 
 
 @pytest.mark.parametrize("entry", ["Versions", "DeleteMarkers", "Uploads"])
-def test_occupied_nonce_prefix_is_refused_before_any_writes(entry, monkeypatch):
+def test_occupied_prefix_is_refused_before_any_writes(entry, monkeypatch):
     settings = Settings("x", "y", "emulator-bucket", "us-east-1", "https://example.invalid")
-    prefix = f"sample-lite/{demo.REPO_NAME}/occupied/"
+    prefix = "test-runs/occupied/"
     client = Mock()
     client.list_object_versions.return_value = (
         {} if entry == "Uploads" else {entry: [{"Key": prefix + "existing", "VersionId": "prior"}]})
@@ -44,12 +73,11 @@ def test_occupied_nonce_prefix_is_refused_before_any_writes(entry, monkeypatch):
         "Uploads": [{"Key": prefix + "existing", "UploadId": "prior-upload"}]}
     generate = Mock(side_effect=AssertionError("source generation attempted for occupied prefix"))
     monkeypatch.setattr(demo.Settings, "from_env", lambda: settings)
-    monkeypatch.setattr(demo, "resolve_nonce", lambda value: "occupied")
     monkeypatch.setattr(demo, "make_client", lambda settings: client)
     monkeypatch.setattr(demo, "make_scaled_batch", generate)
 
-    with pytest.raises(demo.DemoError, match="nonce prefix is occupied"):
-        demo.run(keep=False)
+    with pytest.raises(demo.DemoError, match="choose a new --prefix / PREFIX"):
+        demo.run(keep=False, prefix=prefix.rstrip("/"))
 
     generate.assert_not_called()
     client.delete_object.assert_not_called()
@@ -60,7 +88,7 @@ def test_occupied_nonce_prefix_is_refused_before_any_writes(entry, monkeypatch):
 
 
 def test_upload_cleanup_aborts_only_written_keys():
-    prefix = f"sample-lite/{demo.REPO_NAME}/cleanup"
+    prefix = "test-runs/cleanup"
     written = [prefix + "/ingest/landing/owned.bin"]
     client = Mock()
     client.list_multipart_uploads.return_value = {"Uploads": [
@@ -78,7 +106,7 @@ def test_upload_cleanup_aborts_only_written_keys():
 @pytest.mark.parametrize("failed,low_level,drops", [(0, 0, 2), (1, 3, 0)])
 def test_report_distinguishes_logged_retries_from_injected_drops(capsys, failed, low_level, drops):
     scale = resolve_scale("default")
-    evidence = demo.new_evidence("test", "sample-lite/test", "test-region", scale, 123)
+    evidence = demo.new_evidence("test-runs/test/", "test-region", scale, 123)
     evidence["batches"] = evidence["batches"][:1]
     batch = evidence["batches"][0]
     batch.update(counts={"expected": 34, "verified": 34, "missing": 0, "duplicates": 0},
@@ -107,6 +135,7 @@ def test_report_distinguishes_logged_retries_from_injected_drops(capsys, failed,
 
 def test_invalid_scale_precedes_credentials_and_storage(monkeypatch, capsys):
     monkeypatch.setenv("SCALE", "bogus")
+    monkeypatch.setattr(demo.sys, "argv", ["demo"])
     for name in list(demo.os.environ):
         if name.startswith("B2_"):
             monkeypatch.delenv(name)
@@ -119,7 +148,7 @@ def test_invalid_scale_precedes_credentials_and_storage(monkeypatch, capsys):
 
 
 def test_transfer_table_columns_align(capsys):
-    evidence = demo.new_evidence("test", "sample-lite/test", "test-region", resolve_scale("default"), 123)
+    evidence = demo.new_evidence("test-runs/test/", "test-region", resolve_scale("default"), 123)
     evidence["batches"] = evidence["batches"][:2]
     for batch, counts, retries in zip(evidence["batches"], [(34, 34, 0, 0), (524, 500, 24, 2)], [(1, 23), (12, 3)]):
         batch["counts"] = dict(zip(("expected", "verified", "missing", "duplicates"), counts))
@@ -154,7 +183,7 @@ def test_transfer_table_columns_align(capsys):
 def test_evidence_shaping_labels_and_cut_record():
     for name, label in (("default", "standard"), ("large", "raised")):
         scale = resolve_scale(name)
-        evidence = demo.new_evidence("test", "sample-lite/test", "test-region", scale, 123)
+        evidence = demo.new_evidence("test-runs/test/", "test-region", scale, 123)
         cut = {"seed": 123, "fraction": .3, "target_bytes": 50,
                "shaper_bytes_at_cut": 51, "files_landed_at_cut": 0}
         evidence["batches"][0]["cut"] = cut
@@ -169,7 +198,7 @@ def test_evidence_shaping_labels_and_cut_record():
 def test_failed_run_still_saves_evidence_and_preserves_unowned_keys(tmp_path, monkeypatch, cleanup_failure):
     settings = Settings("x", "y", "emulator-bucket", "us-east-1", "https://example.invalid")
     client = Mock()
-    unowned = {"Versions": [{"Key": "sample-lite/b2-far-region-bulk-ingest/test/unowned", "VersionId": "v"}]}
+    unowned = {"Versions": [{"Key": "test-runs/test/unowned", "VersionId": "v"}]}
     client.list_object_versions.side_effect = [{}, unowned, unowned] if cleanup_failure else [{}, {}, {}]
     client.list_multipart_uploads.return_value = {}
     shaper = Mock(stats=SimpleNamespace(drops=0, connections=0, refused=0))
@@ -177,11 +206,10 @@ def test_failed_run_still_saves_evidence_and_preserves_unowned_keys(tmp_path, mo
     monkeypatch.setattr(demo, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(demo.Settings, "from_env", lambda: settings)
     monkeypatch.setattr(demo, "make_client", lambda settings: client)
-    monkeypatch.setattr(demo, "resolve_nonce", lambda value: "test")
     monkeypatch.setattr(demo, "LinkShaper", Mock(return_value=shaper))
     message = "remain under the run prefix" if cleanup_failure else "shaper unavailable"
     with pytest.raises(demo.DemoError, match=message):
-        demo.run(keep=False, scale=resolve_scale("default"))
+        demo.run(keep=False, scale=resolve_scale("default"), prefix="test-runs/test")
     evidence = json.loads((tmp_path / ".local/verify/demo-evidence.json").read_text())
     assert evidence["scale"] == "default"
     assert evidence["totals"]["expected"] == 185
@@ -195,7 +223,7 @@ def test_failed_run_still_saves_evidence_and_preserves_unowned_keys(tmp_path, mo
 @pytest.mark.parametrize("unowned", [False, True])
 def test_cleanup_versions_exact_keys_paginated_with_delete_markers(unowned):
     client = Mock()
-    prefix = "sample-lite/test/cleanup"
+    prefix = "test-runs/test/cleanup"
     owned = prefix + "/ingest/landing/owned.bin"
     other = prefix + "/ingest/landing/unowned.bin"
     client.list_object_versions.side_effect = [
@@ -295,7 +323,7 @@ def test_multibatch_demo_with_in_memory_storage_and_simulated_wrapper(
     settings = Settings.from_env(FAKE_ENV)
     monkeypatch.setattr(demo, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(demo.Settings, "from_env", lambda: settings)
-    monkeypatch.setattr(demo, "resolve_nonce", lambda value: "unit-test")
+    prefix = "-test-runs/unit.test/"
     rng = demo.new_rng()
     rng.seed(123)
     rng.run_seed = 123
@@ -316,7 +344,9 @@ def test_multibatch_demo_with_in_memory_storage_and_simulated_wrapper(
         def invoke(command, interrupted):
             commands.append((command, interrupted))
             arg = lambda flag: command[command.index(flag) + 1]
-            layout = Layout(arg("--site"), arg("--batch"), arg("--dest-prefix"))
+            dest = next(a.split("=", 1)[1] for a in command if a.startswith("--dest-prefix="))
+            assert dest == prefix
+            layout = Layout(arg("--site"), arg("--batch"), dest)
             source = demo.Path(arg("--source"))
             job = Ingest(layout, source, store, Mock(), tmp_path / "logs")
 
@@ -366,13 +396,16 @@ def test_multibatch_demo_with_in_memory_storage_and_simulated_wrapper(
             return SimpleNamespace(returncode=invoke(command, False))
 
         monkeypatch.setattr(demo.subprocess, "run", run_wrapper)
-        assert demo.run(keep=keep, scale=scale) == 0
+        assert demo.run(keep=keep, scale=scale, prefix=prefix) == 0
         evidence = json.loads((tmp_path / ".local/verify/demo-evidence-large.json").read_text())
+        assert evidence["prefix"] == prefix
+        assert "nonce" not in evidence
         assert sum(b["interrupted"] for b in evidence["batches"]) == 2
         assert len(commands) == 5
         for command, _ in commands:
             source = demo.Path(command[command.index("--source") + 1])
-            assert source.parent.parent == tmp_path / ".local/demo/unit-test/large"
+            work_id = hashlib.sha256(prefix.encode()).hexdigest()
+            assert source.parent.parent == tmp_path / ".local/demo" / work_id / "large"
         for b in evidence["batches"]:
             assert b["counts"] == {"expected": 3, "verified": 3, "missing": 0, "duplicates": 0}
             assert b["exit_codes"] == ([130, 0] if b["interrupted"] else [0])
@@ -394,7 +427,7 @@ def test_multibatch_demo_with_in_memory_storage_and_simulated_wrapper(
         assert evidence["readback"]["bytes"] == 7 * MiB
         assert len(evidence["destination"]) == 9
         assert evidence["cleanup_versions_deleted"] > 0 if not keep else evidence["cleanup_versions_deleted"] == 0
-        assert bool(demo.list_versions(client, BUCKET, evidence["prefix"] + "/")) == keep
+        assert bool(demo.list_versions(client, BUCKET, prefix)) == keep
         shaper.stop.assert_called_once()
     output = capsys.readouterr().out
     assert output.count("B2_ROUNDTRIP ok ") == 1

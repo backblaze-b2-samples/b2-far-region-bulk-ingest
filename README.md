@@ -20,6 +20,10 @@ The default scale is `default`. `large` needs several GB of free disk space and 
 Command-line `SCALE` wins over `.env`, then the caller's environment; unset or empty uses `default`.
 Any other `SCALE` value is an error, checked before B2 configuration or access.
 
+The demo defaults to `b2-far-region-bulk-ingest/<nonce>/` with a fresh random nonce per invocation. To choose the destination, run `make demo PREFIX="<prefix>"` or set `PREFIX` in `.env` or the caller’s environment. A `make` command-line assignment wins over `.env`, which wins over the caller’s environment. When invoking `uv run python -m app.demo --prefix "<prefix>"` directly, load your B2 settings first as shown below. The flag wins over `PREFIX`.
+
+Use a nonempty relative prefix with ASCII letters, digits, underscores, hyphens or periods in each slash-separated segment. Empty segments, a `.` segment and consecutive periods are invalid. The demo normalizes trailing slashes to one `/`. See the [demo walkthrough](docs/walkthrough.md) for each step and what to expect.
+
 Ingest your own batch:
 
 ```bash
@@ -66,7 +70,7 @@ Both scales generate deterministic telemetry CSV and lidar payloads across three
 | `default` | site-a: 2 batches; site-b and site-c: 1 each | 185 total; 32, 48, 40, 56 telemetry files per batch | 2, 2, 2, 3 files of 6 MiB | All 4 |
 | `large` | 2 batches per site, 6 total | 3,144 total; 520 telemetry files per batch | 4 files of 100 MiB per batch | 2 randomly chosen |
 
-Default generates roughly 60 MiB; large generates a few GB. Telemetry files range from a few KiB to about 100 KiB. Generated files remain locally under `.local/demo/<nonce>/<scale>/` after remote cleanup. Separate scale directories prevent source files from a previous large run entering a default run when reusing an emptied nonce prefix.
+Default generates roughly 60 MiB; large generates a few GB. Telemetry files range from a few KiB to about 100 KiB. Generated files remain locally under `.local/demo/<prefix-sha256>/<scale>/` after remote cleanup. The directory uses the SHA-256 of the normalized prefix. Separate scale directories keep the generated files for each scale apart when reusing an emptied prefix.
 
 The demo starts one `app/linkshaper.py` HTTP CONNECT proxy for the whole run. It is configured with latency, a bandwidth cap and connection drops: default uses 120 ms latency and up to 2 drops after 4 MiB; large uses lower latency, a raised cap and up to 4 drops after 4 MiB. rclone reaches B2 through it with TLS intact. Batches run sequentially.
 
@@ -86,12 +90,12 @@ Totals: expected 185, verified 185, missing 0, duplicates 0, reruns 4
 Retry counts vary by run. The demo reads back the largest multipart file with `boto3` (ties ordered by site, batch, path), compares its bytes and SHA-256 with the source and manifest, deletes exactly the object versions it wrote, and ends with exactly one round-trip line:
 
 ```
-B2_ROUNDTRIP ok key=sample-lite/b2-far-region-bulk-ingest/<nonce>/ingest/landing/<site>/<batch>/lidar/sweep-NNNN.bin bytes=<n> sha256=<64 lowercase hex>
+B2_ROUNDTRIP ok key=<prefix>ingest/landing/<site>/<batch>/lidar/sweep-NNNN.bin bytes=<n> sha256=<64 lowercase hex>
 ```
 
-Everything the demo writes stays under `sample-lite/b2-far-region-bulk-ingest/<nonce>/` (`LITE_NONCE` sets the nonce). Before generating files or uploading, the demo refuses to run if any object version, delete marker or unfinished multipart upload exists under that prefix. Cleanup pages versions and delete markers under that prefix, deletes only exact written keys by VersionId using individual `delete_object` calls, and verifies the prefix is empty. Unfinished uploads are aborted only for exact written keys. Choose a fresh nonce for each invocation. `uv run python -m app.demo --keep` leaves the objects in place for inspection; delete them afterwards with your usual tooling, scoped to that prefix.
+Everything the demo writes stays under the selected `<prefix>`, including its trailing slash. Before generating files or uploading, the demo refuses to run if any object version, delete marker or unfinished multipart upload exists under that prefix. Cleanup pages versions and delete markers under that prefix, deletes only exact written keys by VersionId using individual `delete_object` calls, and verifies the prefix is empty. Unfinished uploads are aborted only for exact written keys. Choose a fresh prefix for each invocation. `uv run python -m app.demo --keep` leaves the objects in place for inspection; delete them afterwards with your usual tooling, scoped to that prefix.
 
-Evidence is saved in `.local/verify/demo-evidence.json` for default and `.local/verify/demo-evidence-large.json` for large, including failures after prefix validation. It records the region, tools, scale, shaping configuration (bandwidth label only), random seed and per-batch cut (fraction, target bytes, observed shaper bytes and landed files), counts, attempts, retries, both checks, and files preserved on rerun. It also records `capture_to_verification_seconds` per batch and its sum/max, destination keys and sizes, multipart readback, shaper drops/connections/refusals, aborted uploads and deleted versions. Recovery is shown by passing rclone check and manifest comparison. The timing starts at manifest handoff to ingest; it is an observation of that run with no speed claim, and appears only in evidence, never stdout or transfer reports.
+Evidence is saved in `.local/verify/demo-evidence.json` for default and `.local/verify/demo-evidence-large.json` for large, including failures after prefix validation. It records the normalized prefix, region, tools, scale, shaping configuration (bandwidth label only), random seed and per-batch cut (fraction, target bytes, observed shaper bytes and landed files), counts, attempts, retries, both checks, and files preserved on rerun. It also records `capture_to_verification_seconds` per batch and its sum/max, destination keys and sizes, multipart readback, shaper drops/connections/refusals, aborted uploads and deleted versions. Recovery is shown by passing rclone check and manifest comparison. The timing starts at manifest handoff to ingest; it is an observation of that run with no speed claim, and appears only in evidence, never stdout or transfer reports.
 
 ## When to use
 
@@ -125,4 +129,4 @@ Each `ingest` invocation is an attempt in the report; `retries.reruns` counts in
 
 ## License
 
-MIT, see [LICENSE](LICENSE). rclone (downloaded by `make setup`, not redistributed here) is MIT; boto3 and moto (tests only) are Apache-2.0. Test batches are generated; no third-party data is used.
+See the [repository license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). The sample generates its own test batches.
