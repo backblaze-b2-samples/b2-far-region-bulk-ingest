@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import signal
@@ -19,11 +20,9 @@ from app.ingest import Layout, tools
 from app.linkshaper import LinkShaper
 from app.rclone import REPO_ROOT
 from app.redact import redact
-from app.roundtrip import resolve_nonce, roundtrip_line, sha256_hex
+from app.roundtrip import resolve_prefix, roundtrip_line, sha256_hex
 from app.scenario import DATA_SEED, Scale, choose_cut, new_rng, resolve_scale
 from app.store import SECRET_NAMES, Settings, Store, make_client
-
-REPO_NAME = "b2-far-region-bulk-ingest"
 
 
 class DemoError(RuntimeError):
@@ -37,7 +36,7 @@ def check(condition: bool, message: str) -> None:
 
 def wrapper(layout: Layout, source: Path, proxy: str, log_dir: Path) -> list[str]:
     return [sys.executable, "-m", "app.cli", "ingest", "--source", str(source), "--site", layout.site,
-            "--batch", layout.batch, "--dest-prefix", layout.prefix, "--proxy", proxy, "--log-dir", str(log_dir)]
+            "--batch", layout.batch, f"--dest-prefix={layout.prefix}", "--proxy", proxy, "--log-dir", str(log_dir)]
 
 
 def list_versions(s3, bucket: str, prefix: str) -> list[dict]:
@@ -78,10 +77,11 @@ def check_landing_versions(s3, bucket: str, prefix: str, expected: list[str]) ->
 def abort_written_uploads(s3, bucket: str, prefix: str, written) -> int:
     """Abort only unfinished uploads for exact keys written by this invocation."""
     owned = set(written)
+    scoped = prefix.rstrip("/") + "/"
     uploads = []
     markers = {}
     while True:
-        page = s3.list_multipart_uploads(Bucket=bucket, Prefix=prefix + "/", **markers)
+        page = s3.list_multipart_uploads(Bucket=bucket, Prefix=scoped, **markers)
         uploads.extend(u for u in page.get("Uploads", []) if u["Key"] in owned)
         if not page.get("IsTruncated"):
             break
@@ -91,12 +91,12 @@ def abort_written_uploads(s3, bucket: str, prefix: str, written) -> int:
     return len(uploads)
 
 
-def new_evidence(nonce: str, prefix: str, region: str, scale: Scale, seed: int) -> dict:
+def new_evidence(prefix: str, region: str, scale: Scale, seed: int) -> dict:
     """Evidence schema deliberately excludes the numeric bandwidth setting."""
     shaping = {k: scale.shaping[k] for k in ("latency_ms", "drop_after_bytes", "max_drops")}
     shaping["bandwidth_cap"] = "raised" if scale.name == "large" else "standard"
     return {
-        "nonce": nonce, "prefix": prefix, "region": region, "tools": tools(), "scale": scale.name,
+        "prefix": prefix, "region": region, "tools": tools(), "scale": scale.name,
         "seed": seed, "data_seed": DATA_SEED, "shaping": shaping,
         "batches": [
             {"site": p.site, "batch": p.batch, "files": p.files, "bytes": p.bytes,
@@ -127,7 +127,7 @@ def totals(evidence: dict) -> dict:
 def print_header(scale: Scale, prefix: str, region: str) -> None:
     print(f"scale {scale.name}: {len({p.site for p in scale.batches})} sites, {len(scale.batches)} batches,"
           f" {sum(p.files for p in scale.batches)} files, {sum(p.bytes for p in scale.batches) / MiB:.1f} MiB")
-    print(f"destination {prefix}/ingest/ (region {region})")
+    print(f"destination {prefix}ingest/ (region {region})")
     s = scale.shaping
     print(f"link shaper: {s['latency_ms']} ms latency, bandwidth cap,"
           f" up to {s['max_drops']} connection drops after {s['drop_after_bytes'] // MiB} MiB")
@@ -215,23 +215,22 @@ def verify_batch(store: Store, layout: Layout, before: dict) -> tuple[dict, dict
     return report, manifest, listed
 
 
-def run(keep: bool, scale: Scale | None = None) -> int:
+def run(keep: bool, scale: Scale | None = None, prefix: str | None = None) -> int:
     scale = scale or resolve_scale(os.environ.get("SCALE"))
+    prefix = resolve_prefix(prefix)
     settings = Settings.from_env()
-    nonce = resolve_nonce(os.environ.get("LITE_NONCE"))
-    prefix = f"sample-lite/{REPO_NAME}/{nonce}"
     s3 = make_client(settings)
-    existing = s3.list_object_versions(Bucket=settings.bucket, Prefix=prefix + "/", MaxKeys=1)
-    check(not existing.get("Versions") and not existing.get("DeleteMarkers"),
-          "demo nonce prefix is occupied; choose a new LITE_NONCE")
-    uploads = s3.list_multipart_uploads(Bucket=settings.bucket, Prefix=prefix + "/", MaxUploads=1)
-    check(not uploads.get("Uploads"), "demo nonce prefix is occupied; choose a new LITE_NONCE")
+    occupied = "demo prefix is occupied, choose a new --prefix / PREFIX"
+    existing = s3.list_object_versions(Bucket=settings.bucket, Prefix=prefix, MaxKeys=1)
+    check(not existing.get("Versions") and not existing.get("DeleteMarkers"), occupied)
+    uploads = s3.list_multipart_uploads(Bucket=settings.bucket, Prefix=prefix, MaxUploads=1)
+    check(not uploads.get("Uploads"), occupied)
 
     # No source generation or local writes until the remote prefix is known to be empty.
     rng = new_rng()
-    evidence = new_evidence(nonce, prefix, settings.region, scale, rng.run_seed)
+    evidence = new_evidence(prefix, settings.region, scale, rng.run_seed)
     interrupted = set(rng.sample(range(len(scale.batches)), scale.interrupt_batches))
-    work = REPO_ROOT / ".local" / "demo" / nonce / scale.name
+    work = REPO_ROOT / ".local" / "demo" / sha256_hex(prefix.encode()) / scale.name
     store = Store(s3, settings.bucket)
     written = set()
     for p in scale.batches:
@@ -321,7 +320,7 @@ def run(keep: bool, scale: Scale | None = None) -> int:
     print(f"cleanup: deleted {evidence['cleanup_versions_deleted']} object versions;"
           f" aborted {evidence['unfinished_uploads_aborted']} unfinished uploads")
     if keep:
-        print("kept: objects remain under " + prefix + "/")
+        print("kept: objects remain under " + prefix)
     print(roundtrip_line(key, data))
     return 0
 
@@ -329,13 +328,17 @@ def run(keep: bool, scale: Scale | None = None) -> int:
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--keep", action="store_true", help="leave written objects in B2")
+    parser.add_argument("--prefix", default=os.environ.get("PREFIX"), help="B2 run prefix (overrides PREFIX)")
+    args = parser.parse_args()
     try:
         scale = resolve_scale(os.environ.get("SCALE"))
     except ValueError as exc:
         print(redact(str(exc), [os.environ.get(n) for n in SECRET_NAMES]), file=sys.stderr)
         return 2
     try:
-        return run(keep="--keep" in sys.argv[1:], scale=scale)
+        return run(keep=args.keep, scale=scale, prefix=args.prefix)
     except Exception as exc:  # noqa: BLE001 - one redacted line for any failure
         message = redact(f"{type(exc).__name__}: {exc}", [os.environ.get(n) for n in SECRET_NAMES])
         print(f"B2_ROUNDTRIP fail {message}", file=sys.stderr)
